@@ -1,0 +1,5 @@
+flask
+finnhub-python
+anthropic
+requests
+gunicorn
