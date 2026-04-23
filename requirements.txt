@@ -3,3 +3,4 @@ finnhub-python
 anthropic
 requests
 gunicorn
+psycopg2-binary

@@ -15,40 +15,74 @@ anthropic_client = anthropic.Anthropic(api_key=ANTHROPIC_API_KEY)
 
 app = Flask(__name__)
 
+DATABASE_URL = os.environ.get("DATABASE_URL", "")
 DB_PATH = os.path.join(os.path.dirname(__file__), 'history.db')
 
 
+def _get_conn():
+    if DATABASE_URL:
+        import psycopg2
+        return psycopg2.connect(DATABASE_URL), True
+    return sqlite3.connect(DB_PATH), False
+
+
 def init_db():
-    with sqlite3.connect(DB_PATH) as conn:
-        conn.execute('''
-            CREATE TABLE IF NOT EXISTS search_history (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                ticker TEXT NOT NULL,
-                company_name TEXT,
-                searched_at TEXT NOT NULL
-            )
-        ''')
+    conn, is_pg = _get_conn()
+    try:
+        cur = conn.cursor()
+        if is_pg:
+            cur.execute('''
+                CREATE TABLE IF NOT EXISTS search_history (
+                    id SERIAL PRIMARY KEY,
+                    ticker TEXT NOT NULL,
+                    company_name TEXT,
+                    searched_at TEXT NOT NULL
+                )
+            ''')
+        else:
+            cur.execute('''
+                CREATE TABLE IF NOT EXISTS search_history (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ticker TEXT NOT NULL,
+                    company_name TEXT,
+                    searched_at TEXT NOT NULL
+                )
+            ''')
+        conn.commit()
+    finally:
+        conn.close()
 
 
 def save_search(ticker, company_name=None):
-    with sqlite3.connect(DB_PATH) as conn:
-        conn.execute(
-            'INSERT INTO search_history (ticker, company_name, searched_at) VALUES (?, ?, ?)',
+    conn, is_pg = _get_conn()
+    ph = '%s' if is_pg else '?'
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            f'INSERT INTO search_history (ticker, company_name, searched_at) VALUES ({ph}, {ph}, {ph})',
             (ticker, company_name, datetime.now().strftime('%Y-%m-%d %H:%M:%S'))
         )
+        conn.commit()
+    finally:
+        conn.close()
 
 
 def get_recent_searches(limit=10):
-    with sqlite3.connect(DB_PATH) as conn:
-        conn.row_factory = sqlite3.Row
-        rows = conn.execute('''
+    conn, is_pg = _get_conn()
+    ph = '%s' if is_pg else '?'
+    try:
+        cur = conn.cursor()
+        cur.execute(f'''
             SELECT ticker, company_name, MAX(searched_at) as searched_at
             FROM search_history
-            GROUP BY ticker
-            ORDER BY searched_at DESC
-            LIMIT ?
-        ''', (limit,)).fetchall()
-        return [dict(r) for r in rows]
+            GROUP BY ticker, company_name
+            ORDER BY MAX(searched_at) DESC
+            LIMIT {ph}
+        ''', (limit,))
+        rows = cur.fetchall()
+        return [{'ticker': r[0], 'company_name': r[1], 'searched_at': r[2]} for r in rows]
+    finally:
+        conn.close()
 
 
 init_db()
