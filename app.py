@@ -7,6 +7,9 @@ import json
 import sqlite3
 import os
 
+from dotenv import load_dotenv
+load_dotenv()
+
 ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "")
 FINNHUB_API_KEY = os.environ.get("FINNHUB_API_KEY", "")
 
@@ -36,31 +39,38 @@ def init_db():
                     id SERIAL PRIMARY KEY,
                     ticker TEXT NOT NULL,
                     company_name TEXT,
-                    searched_at TEXT NOT NULL
+                    searched_at TEXT NOT NULL,
+                    report_text TEXT
                 )
             ''')
+            cur.execute('ALTER TABLE search_history ADD COLUMN IF NOT EXISTS report_text TEXT')
         else:
             cur.execute('''
                 CREATE TABLE IF NOT EXISTS search_history (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     ticker TEXT NOT NULL,
                     company_name TEXT,
-                    searched_at TEXT NOT NULL
+                    searched_at TEXT NOT NULL,
+                    report_text TEXT
                 )
             ''')
+            try:
+                cur.execute('ALTER TABLE search_history ADD COLUMN report_text TEXT')
+            except Exception:
+                pass
         conn.commit()
     finally:
         conn.close()
 
 
-def save_search(ticker, company_name=None):
+def save_search(ticker, company_name=None, report_text=None):
     conn, is_pg = _get_conn()
     ph = '%s' if is_pg else '?'
     try:
         cur = conn.cursor()
         cur.execute(
-            f'INSERT INTO search_history (ticker, company_name, searched_at) VALUES ({ph}, {ph}, {ph})',
-            (ticker, company_name, datetime.now().strftime('%Y-%m-%d %H:%M:%S'))
+            f'INSERT INTO search_history (ticker, company_name, searched_at, report_text) VALUES ({ph}, {ph}, {ph}, {ph})',
+            (ticker, company_name, datetime.now().strftime('%Y-%m-%d %H:%M:%S'), report_text)
         )
         conn.commit()
     finally:
@@ -73,14 +83,32 @@ def get_recent_searches(limit=10):
     try:
         cur = conn.cursor()
         cur.execute(f'''
-            SELECT ticker, company_name, MAX(searched_at) as searched_at
+            SELECT ticker, company_name, MAX(searched_at) as searched_at,
+                   MAX(CASE WHEN report_text IS NOT NULL THEN 1 ELSE 0 END) as has_report
             FROM search_history
             GROUP BY ticker, company_name
             ORDER BY MAX(searched_at) DESC
             LIMIT {ph}
         ''', (limit,))
         rows = cur.fetchall()
-        return [{'ticker': r[0], 'company_name': r[1], 'searched_at': r[2]} for r in rows]
+        return [{'ticker': r[0], 'company_name': r[1], 'searched_at': r[2], 'has_report': bool(r[3])} for r in rows]
+    finally:
+        conn.close()
+
+
+def get_saved_report(ticker):
+    conn, is_pg = _get_conn()
+    ph = '%s' if is_pg else '?'
+    try:
+        cur = conn.cursor()
+        cur.execute(f'''
+            SELECT report_text FROM search_history
+            WHERE ticker = {ph} AND report_text IS NOT NULL
+            ORDER BY searched_at DESC
+            LIMIT 1
+        ''', (ticker,))
+        row = cur.fetchone()
+        return row[0] if row else None
     finally:
         conn.close()
 
@@ -337,6 +365,29 @@ def index():
     return render_template("index.html")
 
 
+@app.route("/report/<ticker>")
+def get_report(ticker):
+    ticker = ticker.upper().strip()
+    report = get_saved_report(ticker)
+    conn, is_pg = _get_conn()
+    ph = '%s' if is_pg else '?'
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            f'SELECT company_name FROM search_history WHERE ticker = {ph} ORDER BY searched_at DESC LIMIT 1',
+            (ticker,)
+        )
+        row = cur.fetchone()
+        company_name = row[0] if row else ticker
+    finally:
+        conn.close()
+    return Response(json.dumps({
+        'ticker': ticker,
+        'company_name': company_name,
+        'report_text': report,
+    }, ensure_ascii=False), mimetype='application/json')
+
+
 @app.route("/analyze")
 def analyze():
     ticker = request.args.get("ticker", "").upper().strip()
@@ -392,11 +443,11 @@ def analyze():
                 "news": news,
                 "candles": candles,
             }
-            save_search(ticker, profile.get('name'))
             yield f"data: {json.dumps({'type': 'meta', 'data': meta})}\n\n"
 
             yield f"data: {json.dumps({'type': 'status', 'msg': 'Claude AI 분석 중...'})}\n\n"
 
+            full_report = []
             prompt = build_prompt(ticker, profile, quote, financials, earnings, recommendation, price_target, news, sentiment)
             with anthropic_client.messages.stream(
                 model="claude-sonnet-4-6",
@@ -404,8 +455,10 @@ def analyze():
                 messages=[{"role": "user", "content": prompt}],
             ) as stream:
                 for text in stream.text_stream:
+                    full_report.append(text)
                     yield f"data: {json.dumps({'type': 'chunk', 'text': text})}\n\n"
 
+            save_search(ticker, profile.get('name'), ''.join(full_report))
             yield f"data: {json.dumps({'type': 'done'})}\n\n"
 
         except Exception as e:
